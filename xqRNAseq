@@ -1,0 +1,528 @@
+# ====================== 🔧 Step 1. 构建干净 Seurat 对象（去除多层） ======================
+library(Seurat)
+library(DoubletFinder)
+library(ggplot2)
+
+# 提取原始 counts 层
+counts_control <- GetAssayData(atlas.combined[["RNA"]], layer = "counts.control")
+counts_mutant  <- GetAssayData(atlas.combined[["RNA"]], layer = "counts.mutant")
+
+# 对齐行名并合并
+common_genes   <- intersect(rownames(counts_control), rownames(counts_mutant))
+counts_merged  <- cbind(counts_control[common_genes, ], counts_mutant[common_genes, ])
+
+# 提取 meta data 并对齐
+meta_data      <- atlas.combined@meta.data
+common_cells   <- intersect(colnames(counts_merged), rownames(meta_data))
+counts_final   <- counts_merged[, common_cells]
+meta_final     <- meta_data[common_cells, ]
+
+# 创建干净 Seurat 对象（无layer）
+seu_clean <- CreateSeuratObject(counts = counts_final, meta.data = meta_final)
+
+# ====================== 🔁 Step 2. 标准预处理流程 ======================
+seu_clean <- NormalizeData(seu_clean)
+seu_clean <- FindVariableFeatures(seu_clean, selection.method = "vst", nfeatures = 2000)
+seu_clean <- ScaleData(seu_clean)
+seu_clean <- RunPCA(seu_clean, npcs = 30)
+seu_clean <- RunUMAP(seu_clean, dims = 1:25)
+seu_clean <- FindNeighbors(seu_clean, dims = 1:25)
+seu_clean <- FindClusters(seu_clean, resolution = 1)
+
+# ====================== ⚙️ Step 3. 设置参数 ======================
+PCs_to_use   <- 1:12
+pN_val       <- 0.25
+pK_val       <- 0.09            # 可通过 paramSweep 优化
+doublet_rate <- 0.07            # 假设双细胞比例
+nExp_poi     <- round(doublet_rate * ncol(seu_clean))
+
+# 同型双细胞比例估计（推荐）
+annotations     <- seu_clean@meta.data$seurat_clusters
+homotypic.prop  <- modelHomotypic(annotations)
+nExp_poi.adj    <- round(nExp_poi * (1 - homotypic.prop))
+
+# ====================== 🔍 Step 4. DoubletFinder：两阶段分类 ======================
+
+# 第一步（粗分类）
+seu_clean <- doubletFinder(
+  seu_clean,
+  PCs = PCs_to_use,
+  pN = pN_val,
+  pK = pK_val,
+  nExp = nExp_poi,
+  reuse.pANN = NULL,
+  sct = FALSE
+)
+
+# 第二步（考虑同型双细胞）
+pANN_col <- paste0("pANN_", pN_val, "_", pK_val, "_", nExp_poi)
+seu_clean <- doubletFinder(
+  seu_clean,
+  PCs = PCs_to_use,
+  pN = pN_val,
+  pK = pK_val,
+  nExp = nExp_poi.adj,
+  reuse.pANN = pANN_col,
+  sct = FALSE
+)
+
+# ====================== 📊 Step 5. 可视化 & 总结 ======================
+
+# 找出分类列名
+df_col <- grep("DF.classifications", colnames(seu_clean@meta.data), value = TRUE)
+
+# UMAP 可视化
+DimPlot(seu_clean, group.by = df_col) + ggtitle("DoubletFinder Classification")
+
+# 输出双细胞比例
+table(seu_clean@meta.data[[df_col]]) / ncol(seu_clean)
+
+atlas.combined <- readRDS("F:/0Jiaboquan/single_cell_seq_data/xiaoqiao_data/result/integrated.rds")
+
+# 设置结果保存目录
+RESULTS_DIR <- "F:/0Jiaboquan/single_cell_seq_data/xiaoqiao_data/result"
+dir.create(RESULTS_DIR, showWarnings = FALSE, recursive = TRUE)  # 确保目录存在
+
+# 读取 10X Genomics 数据
+control <- Read10X("F:/0Jiaboquan/single_cell_seq_data/xiaoqiao_data/CNS_count/outs/filtered_feature_bc_matrix")
+mutant <- Read10X("F:/0Jiaboquan/single_cell_seq_data/xiaoqiao_data/SG1_count/outs/filtered_feature_bc_matrix")
+
+# 创建 Seurat 对象
+control <- CreateSeuratObject(counts = control, project = "control", min.cells = 3, min.features = 200)
+mutant <- CreateSeuratObject(counts = mutant, project = "mutant", min.cells = 3, min.features = 200)
+
+
+# 检查 Seurat 对象维度 (基因数 × 细胞数)
+print(dim(control))
+print(dim(mutant))
+
+cat("Mutant 样本 QC:\n")
+cat("Total cells:", ncol(mutant), "\n")
+cat("Median genes per cell:", median(mutant$nFeature_RNA), "\n")
+cat("Mean reads per cell:", round(mean(mutant$nCount_RNA)), "\n")
+
+cat("Control 样本 QC:\n")
+cat("Total cells:", ncol(control), "\n")
+cat("Median genes per cell:", median(control$nFeature_RNA), "\n")
+cat("Mean reads per cell:", round(mean(control$nCount_RNA)), "\n")
+
+# 先运行 NormalizeData()，否则会 fallback 到 "counts"（导致警告）
+control <- NormalizeData(control)
+mutant <- NormalizeData(mutant)
+
+# 计算线粒体基因比例
+control[["percent.mt"]] <- PercentageFeatureSet(control, pattern = "^mt:")  # 用 "-" 替代 ":"，更稳妥
+mutant[["percent.mt"]] <- PercentageFeatureSet(mutant, pattern = "^mt:")
+
+# 输出路径
+qc_plot_path <- file.path(RESULTS_DIR, "QC_violin_plot.pdf")
+
+# 输出 PDF 图
+pdf(qc_plot_path, width = 10, height = 5)
+
+# 明确指定使用 layer = "data"，避免 slot 警告
+p1 <- VlnPlot(control, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+              ncol = 3, layer = "data")
+
+p2 <- VlnPlot(mutant, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+              ncol = 3, layer = "data")
+
+print(p1)
+print(p2)
+
+dev.off()
+
+# 确认保存
+message("✅ QC 小提琴图已保存到: ", qc_plot_path)
+
+# 1. 过滤低质量细胞
+# 设置过滤阈值：基因数在 200 到 4500 之间，线粒体比例小于 20%
+control <- subset(control, subset = nFeature_RNA > 200 & nFeature_RNA < 4500 & percent.mt < 25)
+mutant  <- subset(mutant, subset = nFeature_RNA > 200 & nFeature_RNA < 4500 & percent.mt < 25)
+
+# 3. 可视化数据质量控制结果
+qc_plot_path <- file.path(RESULTS_DIR, "afterQC_violin_plot.pdf")
+pdf(qc_plot_path, width = 10, height = 5)
+
+# 输出小提琴图（3个指标 × 2组）
+VlnPlot(control, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol = 3) + ggtitle("Control")
+VlnPlot(mutant, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol = 3) + ggtitle("Mutant")
+
+dev.off()
+print(paste("✅ QC 小提琴图已保存到:", qc_plot_path))
+
+# ========================== 💾 4. 保存过滤后的 Seurat 对象 ==========================
+saveRDS(control, file = file.path(RESULTS_DIR, "control_filtered.rds"))
+saveRDS(mutant,  file = file.path(RESULTS_DIR, "mutant_filtered.rds"))
+
+print("✅ 所有过滤后的 Seurat 对象已保存到 /data/bqjia/cns_xq/result")
+
+
+# ========================== 📦 加载 R 包 ==========================
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+library(patchwork)
+
+# ========================== 📁 设置输出路径 ==========================
+result_dir <- "F:/0Jiaboquan/single_cell_seq_data/xiaoqiao_data/result"
+dir.create(result_dir, showWarnings = FALSE, recursive = TRUE)
+
+# 加入前缀防止 cell name 冲突
+data.list <- list(control = control, mutant = mutant)
+data.list <- mapply(function(obj, id) {
+  RenameCells(obj, add.cell.id = id)
+}, obj = data.list, id = names(data.list), SIMPLIFY = FALSE)
+
+# 标准化 + HVG
+data.list <- lapply(data.list, function(x) {
+  x <- NormalizeData(x)
+  x <- FindVariableFeatures(x, selection.method = "vst", nfeatures = 2000)
+  return(x)
+})
+
+# 选择整合特征
+features <- SelectIntegrationFeatures(object.list = data.list)
+
+# Scale & PCA
+data.list <- lapply(data.list, function(x) {
+  x <- ScaleData(x, features = features)
+  x <- RunPCA(x, features = features)
+  return(x)
+})
+
+# ========================== 🔗 4. 查找 RPCA anchor ==========================
+atlas.anchors <- FindIntegrationAnchors(
+  object.list = data.list,
+  anchor.features = features,
+  reduction = "rpca",
+  dims = 1:25
+)
+
+# ========================== 🔗 5. 整合样本 ==========================
+atlas.combined <- IntegrateData(
+  anchorset = atlas.anchors,
+  dims = 1:25
+)
+
+# 设置默认 assay 为整合后的数据
+DefaultAssay(atlas.combined) <- "integrated"
+
+###################
+# 设置默认 assay 为 "integrated"（你已完成）
+DefaultAssay(atlas.combined) <- "integrated"
+
+# 🔹 1. PCA（你应该已完成这步，如果还未完成，请取消注释）
+# atlas.combined <- ScaleData(atlas.combined, verbose = TRUE)
+# atlas.combined <- RunPCA(atlas.combined, npcs = 50, verbose = TRUE)
+
+# 🔹 2. UMAP 降维可视化
+atlas.combined <- RunUMAP(atlas.combined, dims = 1:12)
+
+# 🔹 3. 构建最近邻图
+atlas.combined <- FindNeighbors(atlas.combined, dims = 1:12)
+
+# 🔹 4. Louvain 聚类（resolution 可调）
+atlas.combined <- FindClusters(atlas.combined, resolution = 1)
+
+# 🔹 5. 可视化：UMAP + 聚类标签
+DimPlot(atlas.combined, reduction = "umap", label = TRUE, label.size = 5) + NoLegend()
+
+library(DoubletFinder)
+
+# 估算总细胞数
+n_cells <- ncol(atlas.combined)
+
+# 假设双细胞比例为 7%
+doublet_rate <- 0.07
+nExp <- round(n_cells * doublet_rate)
+
+# 参数扫描（建议先试前 20 PCs，可调整）
+sweep.res.list <- paramSweep_v3(atlas.combined, PCs = 1:30, sct = FALSE)
+sweep.stats <- summarizeSweep(sweep.res.list, GT = FALSE)
+bcmvn <- find.pK(sweep.stats)
+
+# 可视化选择拐点处的 pK
+library(ggplot2)
+ggplot(bcmvn, aes(x = as.numeric(as.character(pK)), y = BCmetric)) +
+  geom_line() + geom_point() +
+  xlab("pK") + ylab("BCmetric (越高越好)") +
+  theme_minimal()
+
+###################
+# ========================== 📊 4. PCA & ElbowPlot ==========================
+atlas.combined <- ScaleData(atlas.combined, verbose = TRUE)
+atlas.combined <- RunPCA(atlas.combined, npcs = 50, verbose = TRUE)
+
+pdf(file.path(result_dir, "ElbowPlot_PCA.pdf"), width = 6, height = 5)
+ElbowPlot(atlas.combined, ndims = 50) +
+  ggtitle("PCA Elbow Plot (Top 50 PCs)") +
+  theme_minimal()
+dev.off()
+cat("✅ ElbowPlot 已保存至：ElbowPlot_PCA.pdf\n")
+
+# 📁 保存路径
+save_path <- file.path(result_dir, "integrated.rds")
+
+# 💾 保存 Seurat 对象
+saveRDS(atlas.combined, file = save_path)
+
+# ✅ 打印提示
+message("✅ 整合对象已保存为: ", save_path)
+
+
+atlas.combined <- readRDS("F:/0Jiaboquan/single_cell_seq_data/xiaoqiao_data/result/After_pca_combined12.rds")
+# ========================== 🔬 5. 标准化整合数据后再 PCA ==========================
+DefaultAssay(atlas.combined) <- "integrated"
+atlas.combined <- ScaleData(atlas.combined)
+atlas.combined <- RunPCA(atlas.combined, npcs = 50)
+# ========================== 🌐 5. UMAP & 聚类（dims = 1:40） ==========================
+atlas.combined <- RunUMAP(atlas.combined, reduction = "pca", dims = 1:12)
+atlas.combined <- FindNeighbors(atlas.combined, reduction = "pca", dims = 1:12)
+atlas.combined <- FindClusters(atlas.combined, resolution = 1)
+
+# ========================== 🖼️ 6. 绘制并保存 UMAP 图 ==========================
+umap_plot <- DimPlot(atlas.combined, reduction = "umap", label = TRUE, label.size = 4)
+ggsave(file.path(result_dir, "UMAP_Clusters_All_Merged_12.pdf"),
+       plot = umap_plot, width = 10, height = 6, dpi = 300)
+
+# ========================== 🧬 7. 切换到 RNA 层 & 添加分组信息 ==========================
+DefaultAssay(atlas.combined) <- "RNA"
+
+# 添加 Control vs Mutant 分组信息
+atlas.combined$group <- ifelse(
+  grepl("control", atlas.combined$orig.ident, ignore.case = TRUE),
+  "Control", "Mutant"
+)
+
+# 分组可视化（按 group 拆分）
+umap_split_plot <- DimPlot(atlas.combined, reduction = "umap", label = TRUE, split.by = "group")
+ggsave(file.path(result_dir, "UMAP_Clusters_Control_vs_Mutant_12.pdf"),
+       plot = umap_split_plot, width = 14, height = 6, dpi = 300)
+
+# ========================== 📊 8. 每个 cluster 中 Control / Mutant 数量统计 ==========================
+cat("📊 每个 cluster 中 Control / Mutant 数量分布:\n")
+cluster_counts <- table(atlas.combined$seurat_clusters, atlas.combined$group)
+print(cluster_counts)
+
+# ========================== 🧬 9. 筛选 Marker 基因并保存 top10 ==========================
+markers <- FindAllMarkers(atlas.combined, only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25)
+
+top10 <- markers %>%
+  group_by(cluster) %>%
+  top_n(10, avg_log2FC)
+
+write.csv(top10, file = file.path(result_dir, "top10_markers.csv"), row.names = FALSE)
+
+# ========================== 💾 10. 保存最终整合 Seurat 对象 ==========================
+saveRDS(atlas.combined, file = file.path(result_dir, "After_pca_combined12.rds"))
+
+# ========================== ✅ 11. 设置分组为默认 Idents（便于后续差异分析） ==========================
+Idents(atlas.combined) <- atlas.combined$group
+
+# 打印分组信息
+cat("📊 分组信息统计:\n")
+print(table(atlas.combined$group))
+
+# ========================== 📌 1. 设置结果保存目录 ==========================
+result_dir <- "/data/bqjia/cns_xq/result"
+if (!dir.exists(result_dir)) {
+  dir.create(result_dir, recursive = TRUE)
+}
+
+# ========================== 📌 2. Marker 基因列表（27个） ==========================
+markers <- c('elav', 'ChAT', 'dpn', 'repo', 'Hey', 'nSyb', 'Syt1', 'Snap25', 
+             'trbl', 'dpn', 'wor', 'ase', 'mira', 'insc', 'stg', 'Pen', 'CycE', 
+             'pnt', 'tll', 'ham', 'erm', 'Poxn', 'dap', 'tap', 'Phs', 'N', 'pros')
+
+# ========================== 📌 3. 每 4 个为一组 ==========================
+marker_groups <- split(markers, ceiling(seq_along(markers) / 4))
+
+# ========================== 📌 4. 绘图并保存 PDF（整体 UMAP 不分组） ==========================
+for (i in seq_along(marker_groups)) {
+  selected_markers <- marker_groups[[i]]
+  
+  plot <- FeaturePlot(
+    atlas.combined,
+    features = selected_markers,
+    max.cutoff = 3,
+    cols = c("grey", "red"),
+    reduction = "umap"
+  )
+  
+  pdf_path <- file.path(result_dir, paste0("FeaturePlot_AllMarkers_Group_AD", i, "_4genes.pdf"))
+  ggsave(pdf_path, plot = plot, width = 12, height = 8, dpi = 300)
+  print(paste("✅ FeaturePlot saved to:", pdf_path))
+}
+# ========================== 📌 1. 设置 marker 基因列表 ==========================
+markers <- c("elav", "ChAT", "N", "repo", "Hey", "nSyb", "Syt1", "Snap25",
+             "trbl", "dpn", "wor", "ase", "mira", "insc", "stg", "Pen", "CycE",
+             "pnt", "tll", "ham", "erm", "Poxn", "dap", "tap", "Phs", "pros")
+
+# ========================== 📌 2. 筛选实际存在的基因 ==========================
+valid_genes <- markers[markers %in% rownames(atlas.combined)]
+invalid_genes <- setdiff(markers, valid_genes)
+
+cat("✅ 有效基因数：", length(valid_genes), "\n")
+cat("❌ 无效或未检测到的基因：\n")
+print(invalid_genes)
+
+# ========================== 📌 3. 设置身份为聚类标签 ==========================
+Idents(atlas.combined) <- "seurat_clusters"
+
+# ========================== 📌 4. 绘制 DotPlot 并保存 PDF ==========================
+dotplot_path <- file.path(result_dir, "DotPlot_CNS_Markers_byCluster.pdf")
+
+pdf(dotplot_path, width = 12, height = 8)  # 加高 Y 轴间距
+DotPlot(atlas.combined, features = valid_genes, group.by = "seurat_clusters") +
+  RotatedAxis() +
+  ggtitle("Marker Gene Expression by Cluster") +
+  scale_color_gradient(low = "grey", high = "red") +  # 灰 → 红
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+    axis.text.y = element_text(size = 12),             # 放大 Y 轴字体
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.background = element_blank(),
+    axis.line = element_line(color = "black")
+  )
+dev.off()
+
+cat("✅ DotPlot 已保存至：", dotplot_path, "\n")
+
+dotplot_path <- file.path(result_dir, "DotPlot_CNS_Markers_byCluster_fixed.pdf")
+
+ggsave(dotplot_path, plot = dotplot, width = 12, height = 8, dpi = 300)
+
+shell.exec(dotplot_path)  # 自动调用系统默认程序打开
+
+
+
+
+# ✅ 强制使用 integrated_snn 做新聚类（dims = 20）
+atlas.combined <- FindNeighbors(atlas.combined, reduction = "pca", dims = 1:12)
+atlas.combined <- FindClusters(atlas.combined, resolution = 1, graph.name = "integrated_snn")
+
+# ✅ 设置身份
+Idents(atlas.combined) <- "seurat_clusters"
+length(unique(Idents(atlas.combined)))  # 应该是 24
+
+# ✅ 重绘 DotPlot 图
+dotplot <- DotPlot(atlas.combined, features = valid_genes, group.by = "seurat_clusters") +
+  RotatedAxis() +
+  ggtitle("Marker Gene Expression by Cluster") +
+  scale_color_gradient(low = "grey", high = "red") +
+  theme(axis.text.x = element_text(angle = 90),
+        axis.text.y = element_text(size = 12),
+        plot.title = element_text(hjust = 0.5, face = "bold"))
+
+# ✅ 保存 PDF
+dotplot_path <- file.path(result_dir, "DotPlot_CNS_Markers_byCluster_fixed.pdf")
+ggsave(dotplot_path, plot = dotplot, width = 12, height = 8, dpi = 300)
+
+table(atlas.combined$group)
+
+
+# 📌 1. 加载必要包
+library(Seurat)
+library(ggplot2)
+
+atlas.combined <- readRDS("F:/0Jiaboquan/single_cell_seq_data/xiaoqiao_data/result/After_pca_combined.rds")
+
+# ✅ 1. cluster 为默认身份
+Idents(atlas.combined) <- atlas.combined$seurat_clusters
+
+# ✅ 2. 创建注释表
+celltype <- data.frame(
+  ClusterID = unique(Idents(atlas.combined)),
+  celltype = "Unassigned"
+)
+celltype[celltype$ClusterID %in% c(5, 16), "celltype"] <- "NBI"
+celltype[celltype$ClusterID %in% c(1, 6, 14, 24, 17, 23, 2, 3, 18, 20), "celltype"] <- "Neurons"
+celltype[celltype$ClusterID %in% c(22, 27, 15, 11), "celltype"] <- "Glial cells"
+celltype[celltype$ClusterID %in% c(21, 25, 8, 26), "celltype"] <- "Other celltype"
+celltype[celltype$ClusterID %in% c(4, 12, 13), "celltype"] <- "NBII"
+celltype[celltype$ClusterID %in% c(9, 10, 19), "celltype"] <- "INP"
+celltype[celltype$ClusterID %in% c(7, 0), "celltype"] <- "GMC"
+
+# ✅ 3. 构建 cluster -> celltype 映射向量
+celltype_vec <- setNames(celltype$celltype, as.character(celltype$ClusterID))
+
+# ✅ 4. 将 celltype 映射到每个细胞（确保命名为细胞名）
+celltype_annotation <- celltype_vec[as.character(atlas.combined$seurat_clusters)]
+names(celltype_annotation) <- colnames(atlas.combined)  # ✅ 添加细胞名作为名字
+
+# ✅ 5. 正确添加元数据
+atlas.combined <- AddMetaData(atlas.combined, metadata = celltype_annotation, col.name = "celltype")
+# 自定义颜色映射（可以调整颜色）
+celltype_colors <- c(
+  "NBI" = "#e41a1c",
+  "NBII" = "#377eb8",
+  "Neurons" = "#4daf4a",
+  "Glial cells" = "#984ea3",
+  "INP" = "#ff7f00",
+  "GMC" = "#a65628",
+  "Other celltype" = "gray70"
+)
+
+# 绘制 UMAP 图
+umap_plot <- DimPlot(
+  atlas.combined,
+  reduction = "umap",
+  group.by = "celltype",
+  label = TRUE,
+  label.size = 5,
+  cols = celltype_colors,
+  pt.size = 0.5
+) + NoAxes() + NoLegend()
+
+# 显示图像
+umap_plot
+
+# 💾 9. 保存注释对象
+saveRDS(atlas.combined, file = "F:/0Jiaboquan/single_cell_seq_data/xiaoqiao_data/result/celltype_annotated12.rds")
+
+cat("✅ Seurat 对象已保存到: F:/0Jiaboquan/single_cell_seq_data/xiaoqiao_data/result/celltype_annotated.rds\n")
+
+
+
+# ✅ 设置默认身份为 celltype（确保已经注释）
+Idents(atlas.combined) <- "celltype"
+
+# ✅ 如你希望去除 "Other celltype"，可先子集过滤
+atlas.filtered <- subset(atlas.combined, subset = celltype != "Other celltype")
+
+# ✅ 指定目标基因
+target_genes <- c("IntS11", "IntS9", "IntS4")
+
+# ✅ 绘制 DotPlot（按 celltype 分组）
+library(Seurat)
+library(ggplot2)
+
+dotplot_gene <- DotPlot(
+  atlas.filtered,
+  features = target_genes,
+  group.by = "celltype"  # 按细胞类型分组
+) +
+  scale_color_gradient(low = "#fee8c8", high = "#e34a33") +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 12, face = "bold"),
+    axis.text.y = element_text(size = 12, face = "bold"),
+    plot.title = element_text(hjust = 0.5),
+    legend.position = "right"
+  ) +
+  labs(
+    x = NULL, y = NULL,
+    color = "Mean expression\nin celltype",
+    size = "Fraction of cells\nexpressing gene (%)"
+  )
+
+# ✅ 显示图像
+dotplot_gene
+
+atlas.combined$groups <- sample(c("group1", "group2"), size = ncol(atlas.combined), replace = TRUE)
+features <- c("IntS11", "IntS9", "IntS4")
+atlas.combined
+DotPlot(atlas.combined, features = features) + RotatedAxis()
